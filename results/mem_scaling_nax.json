@@ -1,0 +1,51 @@
+{
+  "hw": {
+    "mlx_version": "0.32.5",
+    "python_version": "3.12.15",
+    "macos_version": "27.2.1",
+    "active_device": "Device(gpu, 0)",
+    "metal_available": true,
+    "device_name": "Apple M5 Max",
+    "architecture": "applegpu_g17s",
+    "memory_size_gb": 137.4,
+    "metal4_nax_supported": true
+  },
+  "slope": 0.9992708015599769,
+  "rows": [
+    {
+      "T": 256,
+      "base_mb": 3.15,
+      "fwd_peak_mb": 1.45,
+      "fb_peak_mb": 4.88,
+      "extra_fb_mb": 1.73
+    },
+    {
+      "T": 512,
+      "base_mb": 6.29,
+      "fwd_peak_mb": 2.92,
+      "fb_peak_mb": 9.77,
+      "extra_fb_mb": 3.47
+    },
+    {
+      "T": 1024,
+      "base_mb": 12.58,
+      "fwd_peak_mb": 5.82,
+      "fb_peak_mb": 19.5,
+      "extra_fb_mb": 6.92
+    },
+    {
+      "T": 2048,
+      "base_mb": 25.17,
+      "fwd_peak_mb": 11.63,
+      "fb_peak_mb": 39.0,
+      "extra_fb_mb": 13.83
+    },
+    {
+      "T": 4096,
+      "base_mb": 50.33,
+      "fwd_peak_mb": 23.27,
+      "fb_peak_mb": 77.99,
+      "extra_fb_mb": 27.66
+    }
+  ]
+}

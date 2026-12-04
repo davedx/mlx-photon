@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlx-photon"
+version = "0.1.0"
+description = "Fused Metal 4 NAX FlashAttention-2 forward, backward, and packed variable-length (varlen) kernels for Apple Silicon (MLX)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Dave Clayton" }
+]
+keywords = [
+    "mlx",
+    "apple-silicon",
+    "metal",
+    "metal4",
+    "nax",
+    "flash-attention",
+    "attention",
+    "varlen",
+    "llm-training",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "mlx>=0.32.0,<0.34.0",
+    "numpy>=1.24.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/davedx/mlx-photon"
+Repository = "https://github.com/davedx/mlx-photon"
+Issues = "https://github.com/davedx/mlx-photon/issues"
+
+[project.optional-dependencies]
+dev = ["ruff>=0.8"]
+
+[tool.setuptools.packages.find]
+include = ["mlx_photon*"]
+
+[tool.setuptools.package-data]
+mlx_photon = ["metal/*"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82", "F811", "F841", "B006", "B008", "B018"]

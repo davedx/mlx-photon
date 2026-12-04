@@ -1,0 +1,138 @@
+{
+  "shape": {
+    "B": 8,
+    "Hq": 12,
+    "Hkv": 4,
+    "T": 2048,
+    "D": 64,
+    "iters": 5,
+    "tiles": [
+      64,
+      128,
+      256,
+      512
+    ],
+    "json_out": "results/vjp_tiles_125m.json"
+  },
+  "rows": [
+    {
+      "bq": "default",
+      "bk": "default",
+      "median_ms": 37.732,
+      "min_ms": 19.904,
+      "peak_mem_mb": 1347.9
+    },
+    {
+      "bq": "64",
+      "bk": "64",
+      "median_ms": 73.051,
+      "min_ms": 43.949,
+      "peak_mem_mb": 478.9
+    },
+    {
+      "bq": "64",
+      "bk": "128",
+      "median_ms": 40.977,
+      "min_ms": 35.469,
+      "peak_mem_mb": 484.2
+    },
+    {
+      "bq": "64",
+      "bk": "256",
+      "median_ms": 42.81,
+      "min_ms": 23.48,
+      "peak_mem_mb": 494.7
+    },
+    {
+      "bq": "64",
+      "bk": "512",
+      "median_ms": 37.246,
+      "min_ms": 26.54,
+      "peak_mem_mb": 515.6
+    },
+    {
+      "bq": "128",
+      "bk": "64",
+      "median_ms": 52.226,
+      "min_ms": 38.465,
+      "peak_mem_mb": 484.4
+    },
+    {
+      "bq": "128",
+      "bk": "128",
+      "median_ms": 39.336,
+      "min_ms": 20.826,
+      "peak_mem_mb": 492.8
+    },
+    {
+      "bq": "128",
+      "bk": "256",
+      "median_ms": 30.99,
+      "min_ms": 20.681,
+      "peak_mem_mb": 509.6
+    },
+    {
+      "bq": "128",
+      "bk": "512",
+      "median_ms": 50.09,
+      "min_ms": 41.176,
+      "peak_mem_mb": 543.2
+    },
+    {
+      "bq": "256",
+      "bk": "64",
+      "median_ms": 60.279,
+      "min_ms": 41.839,
+      "peak_mem_mb": 495.5
+    },
+    {
+      "bq": "256",
+      "bk": "128",
+      "median_ms": 34.768,
+      "min_ms": 21.677,
+      "peak_mem_mb": 510.1
+    },
+    {
+      "bq": "256",
+      "bk": "256",
+      "median_ms": 29.521,
+      "min_ms": 18.609,
+      "peak_mem_mb": 539.5
+    },
+    {
+      "bq": "256",
+      "bk": "512",
+      "median_ms": 28.494,
+      "min_ms": 18.656,
+      "peak_mem_mb": 598.2
+    },
+    {
+      "bq": "512",
+      "bk": "64",
+      "median_ms": 53.561,
+      "min_ms": 32.354,
+      "peak_mem_mb": 517.5
+    },
+    {
+      "bq": "512",
+      "bk": "128",
+      "median_ms": 33.855,
+      "min_ms": 23.194,
+      "peak_mem_mb": 544.7
+    },
+    {
+      "bq": "512",
+      "bk": "256",
+      "median_ms": 30.863,
+      "min_ms": 22.504,
+      "peak_mem_mb": 599.3
+    },
+    {
+      "bq": "512",
+      "bk": "512",
+      "median_ms": 25.232,
+      "min_ms": 18.344,
+      "peak_mem_mb": 708.3
+    }
+  ]
+}
