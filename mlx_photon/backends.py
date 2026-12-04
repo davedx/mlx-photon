@@ -158,23 +158,18 @@ def run_dense_mlx_sdpa(
 
     if mask is None and causal and not has_win:
         sdpa_mask = "causal"
-        win_arg = -1
     elif mask is None and not causal and not has_win:
         sdpa_mask = None
-        win_arg = -1
     elif mask is None and has_win and causal:
-        # Upstream MLX SDPA supports causal + window_size natively on forward;
-        # check backward support cleanly via explicit bool mask when window_size > 0 so grad always works.
+        # Build explicit bool mask when window_size > 0 so backward VJP works across MLX 0.32.x.
         q_off = Tk - Tq
         rows = mx.arange(Tq, dtype=mx.int32)[:, None] + q_off
         cols = mx.arange(Tk, dtype=mx.int32)[None, :]
         sdpa_mask = (rows >= cols) & ((rows - cols) < window_size)
-        win_arg = -1
     elif mask is None and has_win and not causal:
         rows = mx.arange(Tq, dtype=mx.int32)[:, None]
         cols = mx.arange(Tk, dtype=mx.int32)[None, :]
         sdpa_mask = ((rows - cols) < window_size) & ((cols - rows) < window_size)
-        win_arg = -1
     else:
         # Explicit user mask combined with optional causal/window constraints
         if causal or has_win:
@@ -194,9 +189,8 @@ def run_dense_mlx_sdpa(
                 sdpa_mask = mx.where(allow, mask.astype(q.dtype), mx.array(-mx.inf, dtype=q.dtype))
         else:
             sdpa_mask = mask
-        win_arg = -1
 
-    out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, window_size=win_arg, mask=sdpa_mask)
+    out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=sdpa_mask)
     if return_lse:
         lse = compute_lse_mlx(q, k, scale=scale, causal=causal, window_size=window_size, mask=mask)
         return out, lse
@@ -287,6 +281,95 @@ def run_varlen_block(
     if return_lse:
         true_mask = mx.array(allow_np)[None, None, :, :]
         lse4 = compute_lse_mlx(q4, k4, scale=scale, causal=False, window_size=-1, mask=true_mask)
+        return out, lse4[0]
+    return out
+
+
+def run_varlen_tiles_block(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    q_tiles: mx.array,
+    k_tiles: mx.array,
+    *,
+    scale: float,
+    causal: bool = True,
+    window_size: int = -1,
+    return_lse: bool = False,
+):
+    """Pure-MLX, `@mx.compile`-safe packed varlen fallback consuming dynamic `(q_tiles, k_tiles)`.
+
+    Reconstructs exact document boundaries strictly inside MLX (zero `np.array` calls, zero host
+    syncs) from `q_tiles [Nt, 5]` rows `(qs, qe, ks, ke, local_tile_start)` where each active
+    document has one `local_tile_start == 0` entry and padded dummy tiles have `qs == qe == 0`.
+    """
+    _ = k_tiles  # document spans are completely specified by q_tiles' (qs, qe, ks, ke)
+    total_q, Hq, _ = q.shape
+    total_k = k.shape[0]
+    Dv = v.shape[-1]
+    if total_q == 0 or total_k == 0:
+        out = mx.zeros((total_q, Hq, Dv), dtype=q.dtype)
+        if return_lse:
+            return out, mx.full((Hq, total_q), -mx.inf, dtype=mx.float32)
+        return out
+
+    qt = q_tiles.reshape(-1, 5).astype(mx.int32)
+    qs = qt[:, 0]
+    qe = qt[:, 1]
+    ks = qt[:, 2]
+    ke = qt[:, 3]
+    loc = qt[:, 4]
+
+    # One canonical entry per active document (dummy rows have qs == qe == 0; pad tails have ks == ke == 0)
+    active = (qe > qs) & (ke > ks) & (loc == 0)
+    t_idx = mx.arange(total_q, dtype=mx.int32)
+    s_idx = mx.arange(total_k, dtype=mx.int32)
+
+    in_q = active[:, None] & (t_idx[None, :] >= qs[:, None]) & (t_idx[None, :] < qe[:, None])
+    in_k = active[:, None] & (s_idx[None, :] >= ks[:, None]) & (s_idx[None, :] < ke[:, None])
+
+    # Because documents are disjoint, every (t, s) dot product is exact 0.0 or 1.0
+    same_doc = (in_q.astype(mx.float32).T @ in_k.astype(mx.float32)) > 0.5
+
+    in_q_i = in_q.astype(mx.int32)
+    in_k_i = in_k.astype(mx.int32)
+    doc_qs = mx.sum(in_q_i * qs[:, None], axis=0)
+    doc_qe = mx.sum(in_q_i * qe[:, None], axis=0)
+    doc_ks_q = mx.sum(in_q_i * ks[:, None], axis=0)
+    doc_ke_q = mx.sum(in_q_i * ke[:, None], axis=0)
+    doc_ks_s = mx.sum(in_k_i * ks[:, None], axis=0)
+
+    pos_q = t_idx - doc_qs
+    pos_k = s_idx - doc_ks_s
+    seq_off_q = ((doc_ke_q - doc_ks_q) - (doc_qe - doc_qs)) if causal else mx.zeros_like(pos_q)
+    rel = (pos_q + seq_off_q)[:, None] - pos_k[None, :]
+
+    allow = same_doc
+    if causal:
+        allow = allow & (rel >= 0)
+    if window_size is not None and window_size > 0:
+        allow = allow & (rel < window_size)
+        if not causal:
+            allow = allow & ((-rel) < window_size)
+
+    row_has_key = mx.any(allow, axis=-1, keepdims=True)
+    col0 = s_idx[None, :] == 0
+    safe_allow = mx.where(row_has_key, allow, col0)
+
+    q4 = q.transpose(1, 0, 2)[None, ...]
+    k4 = k.transpose(1, 0, 2)[None, ...]
+    v4 = v.transpose(1, 0, 2)[None, ...]
+    mask4 = safe_allow[None, None, :, :]
+
+    if total_q <= 8:
+        out4 = reference_attention_mlx_fp32(q4, k4, v4, scale=scale, causal=False, window_size=-1, mask=mask4)
+    else:
+        out4 = mx.fast.scaled_dot_product_attention(q4, k4, v4, scale=scale, mask=mask4)
+    out4 = mx.where(row_has_key[None, None, :, :], out4, mx.zeros_like(out4))
+    out = out4[0].transpose(1, 0, 2)
+
+    if return_lse:
+        lse4 = compute_lse_mlx(q4, k4, scale=scale, causal=False, window_size=-1, mask=allow[None, None, :, :])
         return out, lse4[0]
     return out
 

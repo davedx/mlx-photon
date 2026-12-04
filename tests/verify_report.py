@@ -99,7 +99,9 @@ def _print_diagnostic_tables(backend: str, seeds: int, device_mode: str, json_ou
             print(f"{target:11.1f} | {b.o.rel_l2:10.5f} | {b.dq.rel_l2:10.5f} | {b.dk.rel_l2:10.5f} | {b.dv.rel_l2:10.5f} | {str(b.all_finite()):>6}")
             logit_records.append({"target_logit": target, **bundle_to_dict(b)})
 
-        # 3. Packed varlen summary
+        # 3. Packed varlen summary (dynamic @mx.compile tile tables + exact cross-doc isolation)
+        from mlx_photon import build_varlen_tiles, flash_attention_varlen_tiles
+
         cu = np.array([0, 1, 8, 8, 21, 52, 85, 150], dtype=np.int32)
         total = 155
         qv = mx.array(rng.standard_normal((total, 12, 64)).astype(np.float32)).astype(mx.bfloat16)
@@ -113,6 +115,26 @@ def _print_diagnostic_tables(backend: str, seeds: int, device_mode: str, json_ou
             f"\n### 3. Packed Varlen (7 docs incl. len=1 & len=0 + 5 pad tail, GQA 12/4, D=64, bf16):\n"
             f"O={bv.o.rel_l2:.5f} | dQ={bv.dq.rel_l2:.5f} | dK={bv.dk.rel_l2:.5f} | dV={bv.dv.rel_l2:.5f} | "
             f"min_cos={bv.min_cosine():.6f} | all_finite={bv.all_finite()}"
+        )
+
+        # 4. Compiled dynamic tile-table check (padded max_tiles=16)
+        qt, kt = build_varlen_tiles(cu, total_q=total, max_q_tiles=16, max_k_tiles=16)
+
+        @mx.compile
+        def _compiled_tiles_step(qq, kk, vv_, do_, qt_, kt_):
+            def fn(q_, k_, v_):
+                o_ = flash_attention_varlen_tiles(q_, k_, v_, qt_, kt_, causal=True, backend=backend)
+                return (o_.astype(mx.float32) * do_.astype(mx.float32)).sum(), o_
+            (_, o_), gs = mx.value_and_grad(fn, argnums=(0, 1, 2))(qq, kk, vv_)
+            return o_, gs[0], gs[1], gs[2]
+
+        ot, dqt, dkt, dvt = _compiled_tiles_step(qv, kv, vv, dov, qt, kt)
+        mx.eval(ot, dqt, dkt, dvt)
+        bt = compute_attn_bundle(ot, dqt, dkt, dvt, ov64, dqv64, dkv64, dvv64)
+        print(
+            f"\n### 4. Compiled Dynamic Varlen Tiles (max_tiles=16 padded, @mx.compile):\n"
+            f"O={bt.o.rel_l2:.5f} | dQ={bt.dq.rel_l2:.5f} | dK={bt.dk.rel_l2:.5f} | dV={bt.dv.rel_l2:.5f} | "
+            f"min_cos={bt.min_cosine():.6f} | all_finite={bt.all_finite()}"
         )
 
         if last_spot is not None:

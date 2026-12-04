@@ -432,6 +432,169 @@ def run_dense_nax(
     return O
 
 
+def build_varlen_tiles(
+    cu_seqlens_q,
+    cu_seqlens_k=None,
+    *,
+    total_q: int,
+    total_k: Optional[int] = None,
+    max_q_tiles: Optional[int] = None,
+    max_k_tiles: Optional[int] = None,
+    bq: int = 64,
+    bk: int = 64,
+) -> tuple[mx.array, mx.array]:
+    """Pre-build fixed-shape `(q_tiles [Nq, 5], k_tiles [Nk, 5])` int32 tile tables on CPU.
+
+    Designed for `@mx.compile` training loops: call this in the dataloader (outside `@mx.compile`)
+    with fixed `max_q_tiles` / `max_k_tiles` so every step reuses a single compiled graph while
+    dynamically changing document boundaries. Unused rows are padded with `(0, 0, 0, 0, 0)` dummy
+    tiles that all NAX kernels skip in one instruction without touching memory.
+    """
+    cu_q = np.array(cu_seqlens_q, dtype=np.int64).ravel()
+    cu_k = cu_q if cu_seqlens_k is None else np.array(cu_seqlens_k, dtype=np.int64).ravel()
+    tk = int(total_q) if total_k is None else int(total_k)
+    tq = int(total_q)
+    if len(cu_q) < 2 or cu_q.shape != cu_k.shape:
+        raise ValueError(f"cu_seqlens must be 1D with matching length >= 2, got {cu_q.shape} vs {cu_k.shape}")
+    if cu_q[0] != 0 or cu_k[0] != 0:
+        raise ValueError(f"cu_seqlens must start at 0, got q[0]={cu_q[0]}, k[0]={cu_k[0]}")
+    if np.any(np.diff(cu_q) < 0) or np.any(np.diff(cu_k) < 0):
+        raise ValueError("cu_seqlens must be monotonically non-decreasing")
+    if cu_q[-1] > tq or cu_k[-1] > tk:
+        raise ValueError(f"cu_seqlens endpoint ({cu_q[-1]}, {cu_k[-1]}) exceeds tensor lengths ({tq}, {tk})")
+
+    q_flat, nq, k_flat, nk = _build_varlen_tiles(cu_q, cu_k, tq, tk, bq=bq, bk=bk)
+    q_np = np.array(q_flat, dtype=np.int32).reshape(-1, 5)[:nq] if nq > 0 else np.zeros((0, 5), dtype=np.int32)
+    k_np = np.array(k_flat, dtype=np.int32).reshape(-1, 5)[:nk] if nk > 0 else np.zeros((0, 5), dtype=np.int32)
+
+    if max_q_tiles is not None:
+        if nq > max_q_tiles:
+            raise ValueError(f"Packed batch requires {nq} Q-tiles, exceeding max_q_tiles={max_q_tiles}")
+        pad_q = np.zeros((max_q_tiles, 5), dtype=np.int32)
+        if nq > 0:
+            pad_q[:nq] = q_np
+        q_np = pad_q
+    elif nq == 0:
+        q_np = np.zeros((1, 5), dtype=np.int32)
+
+    if max_k_tiles is not None:
+        if nk > max_k_tiles:
+            raise ValueError(f"Packed batch requires {nk} K-tiles, exceeding max_k_tiles={max_k_tiles}")
+        pad_k = np.zeros((max_k_tiles, 5), dtype=np.int32)
+        if nk > 0:
+            pad_k[:nk] = k_np
+        k_np = pad_k
+    elif nk == 0:
+        k_np = np.zeros((1, 5), dtype=np.int32)
+
+    return mx.array(q_np, dtype=mx.int32), mx.array(k_np, dtype=mx.int32)
+
+
+def build_docmask_tiles(
+    doc_ids,
+    *,
+    max_q_tiles: Optional[int] = None,
+    max_k_tiles: Optional[int] = None,
+    bq: int = 64,
+    bk: int = 64,
+) -> Optional[tuple[mx.array, mx.array]]:
+    """Pre-build fixed-shape `(q_tiles [Nq, 5], k_tiles [Nk, 5])` for contiguous batched `doc_ids [B, T]`.
+
+    Returns `None` if any batch row has non-contiguous/interleaved document IDs.
+    """
+    info = try_doc_ids_to_varlen_tiles(doc_ids, bq=bq, bk=bk)
+    if info is None:
+        return None
+    q_flat, nq, k_flat, nk = info
+    q_np = np.array(q_flat, dtype=np.int32).reshape(-1, 5)[:nq] if nq > 0 else np.zeros((0, 5), dtype=np.int32)
+    k_np = np.array(k_flat, dtype=np.int32).reshape(-1, 5)[:nk] if nk > 0 else np.zeros((0, 5), dtype=np.int32)
+
+    if max_q_tiles is not None:
+        if nq > max_q_tiles:
+            raise ValueError(f"Docmask batch requires {nq} Q-tiles, exceeding max_q_tiles={max_q_tiles}")
+        pad_q = np.zeros((max_q_tiles, 5), dtype=np.int32)
+        if nq > 0:
+            pad_q[:nq] = q_np
+        q_np = pad_q
+    elif nq == 0:
+        q_np = np.zeros((1, 5), dtype=np.int32)
+
+    if max_k_tiles is not None:
+        if nk > max_k_tiles:
+            raise ValueError(f"Docmask batch requires {nk} K-tiles, exceeding max_k_tiles={max_k_tiles}")
+        pad_k = np.zeros((max_k_tiles, 5), dtype=np.int32)
+        if nk > 0:
+            pad_k[:nk] = k_np
+        k_np = pad_k
+    elif nk == 0:
+        k_np = np.zeros((1, 5), dtype=np.int32)
+
+    return mx.array(q_np, dtype=mx.int32), mx.array(k_np, dtype=mx.int32)
+
+
+@lru_cache(maxsize=64)
+def _make_varlen_tiles_nax_op(scale: float, causal: bool, window_size: int):
+    """Cached `@mx.compile`-safe varlen NAX custom op accepting dynamic `(q_tiles, k_tiles)` arrays."""
+
+    @mx.custom_function
+    def _varlen_tiles_nax(q: mx.array, k: mx.array, v: mx.array, q_tiles: mx.array, k_tiles: mx.array):
+        qt = q_tiles.reshape(-1, 5)
+        nq = int(qt.shape[0])
+        return _launch_fwd(
+            q, k, v,
+            scale=scale, causal=causal, window_size=window_size,
+            is_varlen=True, q_tiles=qt.reshape(-1), num_q_tiles=nq,
+        )
+
+    @_varlen_tiles_nax.vjp
+    def _varlen_tiles_nax_vjp(primals, cotangents, outputs):
+        q, k, v, q_tiles, k_tiles = primals
+        qt = q_tiles.reshape(-1, 5)
+        kt = k_tiles.reshape(-1, 5)
+        nq = int(qt.shape[0])
+        nk = int(kt.shape[0])
+        dO = cotangents[0].astype(q.dtype)
+        O, lse2 = outputs
+        dQ, dK, dV = _launch_bwd(
+            q, k, v, O, lse2, dO,
+            scale=scale, causal=causal, window_size=window_size,
+            is_varlen=True, q_tiles=qt.reshape(-1), num_q_tiles=nq,
+            k_tiles=kt.reshape(-1), num_k_tiles=nk,
+        )
+        return dQ, dK, dV, mx.zeros_like(q_tiles), mx.zeros_like(k_tiles)
+
+    return _varlen_tiles_nax
+
+
+def run_varlen_tiles_nax(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    q_tiles: mx.array,
+    k_tiles: mx.array,
+    *,
+    scale: float,
+    causal: bool = True,
+    window_size: int = -1,
+    return_lse: bool = False,
+):
+    """Execute `@mx.compile`-safe packed varlen NAX FlashAttention-2 with pre-built dynamic tile tables."""
+    total_q, Hq, D = q.shape
+    total_k = k.shape[0]
+    if total_q == 0 or total_k == 0:
+        O = mx.zeros((total_q, Hq, D), dtype=q.dtype)
+        if return_lse:
+            return O, mx.full((Hq, total_q), -mx.inf, dtype=mx.float32)
+        return O
+
+    win = int(window_size) if (window_size is not None and window_size > 0) else -1
+    op = _make_varlen_tiles_nax_op(float(scale), bool(causal), win)
+    O, lse2 = op(q, k, v, q_tiles, k_tiles)
+    if return_lse:
+        return O, lse2 * _LN2
+    return O
+
+
 def run_varlen_nax(
     q: mx.array,
     k: mx.array,
@@ -457,30 +620,12 @@ def run_varlen_nax(
 
     win = int(window_size) if (window_size is not None and window_size > 0) else -1
     q_tiles, nq, k_tiles, nk = _build_varlen_tiles(cu_q, cu_k, total_q, total_k)
-
-    @mx.custom_function
-    def _varlen_nax(q_: mx.array, k_: mx.array, v_: mx.array):
-        return _launch_fwd(
-            q_, k_, v_,
-            scale=float(scale), causal=bool(causal), window_size=win,
-            is_varlen=True, q_tiles=q_tiles, num_q_tiles=nq,
-        )
-
-    @_varlen_nax.vjp
-    def _varlen_nax_vjp(primals, cotangents, outputs):
-        q_, k_, v_ = primals
-        dO = cotangents[0].astype(q_.dtype)
-        O, lse2 = outputs
-        return _launch_bwd(
-            q_, k_, v_, O, lse2, dO,
-            scale=float(scale), causal=bool(causal), window_size=win,
-            is_varlen=True, q_tiles=q_tiles, num_q_tiles=nq, k_tiles=k_tiles, num_k_tiles=nk,
-        )
-
-    O, lse2 = _varlen_nax(q, k, v)
-    if return_lse:
-        return O, lse2 * _LN2
-    return O
+    qt2 = q_tiles.reshape(-1, 5) if nq > 0 else mx.zeros((1, 5), dtype=mx.int32)
+    kt2 = k_tiles.reshape(-1, 5) if nk > 0 else mx.zeros((1, 5), dtype=mx.int32)
+    return run_varlen_tiles_nax(
+        q, k, v, qt2, kt2,
+        scale=float(scale), causal=bool(causal), window_size=win, return_lse=return_lse,
+    )
 
 
 def try_doc_ids_to_varlen_tiles(doc_ids: mx.array, bq: int = 64, bk: int = 64):
@@ -542,7 +687,12 @@ def run_docmask_nax(
     """Execute batched `[B, H, T, D]` contiguous document-masked attention via NAX varlen kernels."""
     B, Hq, T, D = q.shape
     Hkv = k.shape[1]
-    q_tiles, nq, k_tiles, nk = tiles_info
+    if len(tiles_info) == 2:
+        qt2, kt2 = tiles_info
+    else:
+        q_tiles, nq, k_tiles, nk = tiles_info
+        qt2 = q_tiles.reshape(-1, 5) if nq > 0 else mx.zeros((1, 5), dtype=mx.int32)
+        kt2 = k_tiles.reshape(-1, 5) if nk > 0 else mx.zeros((1, 5), dtype=mx.int32)
     win = int(window_size) if (window_size is not None and window_size > 0) else -1
 
     # [B, H, T, D] -> [B*T, H, D]
@@ -550,30 +700,16 @@ def run_docmask_nax(
     kf = k.transpose(0, 2, 1, 3).reshape(B * T, Hkv, D)
     vf = v.transpose(0, 2, 1, 3).reshape(B * T, Hkv, D)
 
-    @mx.custom_function
-    def _doc_nax(q_: mx.array, k_: mx.array, v_: mx.array):
-        return _launch_fwd(
-            q_, k_, v_,
-            scale=float(scale), causal=bool(causal), window_size=win,
-            is_varlen=True, q_tiles=q_tiles, num_q_tiles=nq,
-        )
-
-    @_doc_nax.vjp
-    def _doc_nax_vjp(primals, cotangents, outputs):
-        q_, k_, v_ = primals
-        dO = cotangents[0].astype(q_.dtype)
-        O, lse2 = outputs
-        return _launch_bwd(
-            q_, k_, v_, O, lse2, dO,
-            scale=float(scale), causal=bool(causal), window_size=win,
-            is_varlen=True, q_tiles=q_tiles, num_q_tiles=nq, k_tiles=k_tiles, num_k_tiles=nk,
-        )
-
-    Of, lse2f = _doc_nax(qf, kf, vf)
-    # [B*T, Hq, D] -> [B, Hq, T, D]
-    O = Of.reshape(B, T, Hq, D).transpose(0, 2, 1, 3)
     if return_lse:
-        # [Hq, B*T] -> [Hq, B, T] -> [B, Hq, T]
-        lse = (lse2f * _LN2).reshape(Hq, B, T).transpose(1, 0, 2)
+        Of, lsef = run_varlen_tiles_nax(
+            qf, kf, vf, qt2, kt2,
+            scale=float(scale), causal=bool(causal), window_size=win, return_lse=True,
+        )
+        O = Of.reshape(B, T, Hq, D).transpose(0, 2, 1, 3)
+        lse = lsef.reshape(Hq, B, T).transpose(1, 0, 2)
         return O, lse
-    return O
+    Of = run_varlen_tiles_nax(
+        qf, kf, vf, qt2, kt2,
+        scale=float(scale), causal=bool(causal), window_size=win, return_lse=False,
+    )
+    return Of.reshape(B, T, Hq, D).transpose(0, 2, 1, 3)
