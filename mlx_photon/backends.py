@@ -144,15 +144,24 @@ def run_dense_mlx_sdpa(
     return_lse: bool = False,
 ):
     """Execute dense attention via upstream `mx.fast.scaled_dot_product_attention`."""
-    Tq, Tk = q.shape[2], k.shape[2]
-    has_win = window_size is not None and window_size > 0
+    B, Hq, Tq, _ = q.shape
+    Tk = k.shape[2]
+    Dv = v.shape[-1]
+    if B == 0 or Tq == 0 or Tk == 0:
+        out = mx.zeros((B, Hq, Tq, Dv), dtype=q.dtype)
+        if return_lse:
+            return out, mx.full((B, Hq, Tq), -mx.inf, dtype=mx.float32)
+        return out
+
+    has_win = window_size is not None and 0 < window_size < max(Tq, Tk)
+    eff_win = int(window_size) if has_win else -1
 
     # Guard upstream MLX 0.32.5 bug: for very small Tq (<= 8), MLX's SDPA dispatches to its
     # decode vector kernel which does not save LSE and raises RuntimeError on backward VJP.
     if Tq <= 8:
-        out = reference_attention_mlx_fp32(q, k, v, scale=scale, causal=causal, window_size=window_size, mask=mask)
+        out = reference_attention_mlx_fp32(q, k, v, scale=scale, causal=causal, window_size=eff_win, mask=mask)
         if return_lse:
-            lse = compute_lse_mlx(q, k, scale=scale, causal=causal, window_size=window_size, mask=mask)
+            lse = compute_lse_mlx(q, k, scale=scale, causal=causal, window_size=eff_win, mask=mask)
             return out, lse
         return out
 
@@ -165,11 +174,11 @@ def run_dense_mlx_sdpa(
         q_off = Tk - Tq
         rows = mx.arange(Tq, dtype=mx.int32)[:, None] + q_off
         cols = mx.arange(Tk, dtype=mx.int32)[None, :]
-        sdpa_mask = (rows >= cols) & ((rows - cols) < window_size)
+        sdpa_mask = (rows >= cols) & ((rows - cols) < eff_win)
     elif mask is None and has_win and not causal:
         rows = mx.arange(Tq, dtype=mx.int32)[:, None]
         cols = mx.arange(Tk, dtype=mx.int32)[None, :]
-        sdpa_mask = ((rows - cols) < window_size) & ((cols - rows) < window_size)
+        sdpa_mask = ((rows - cols) < eff_win) & ((cols - rows) < eff_win)
     else:
         # Explicit user mask combined with optional causal/window constraints
         if causal or has_win:
@@ -180,9 +189,9 @@ def run_dense_mlx_sdpa(
             if causal:
                 allow = allow & (rows >= cols)
             if has_win:
-                allow = allow & ((rows - cols) < window_size)
+                allow = allow & ((rows - cols) < eff_win)
                 if not causal:
-                    allow = allow & ((cols - rows) < window_size)
+                    allow = allow & ((cols - rows) < eff_win)
             if mask.dtype == mx.bool_:
                 sdpa_mask = allow & mask
             else:
@@ -190,9 +199,26 @@ def run_dense_mlx_sdpa(
         else:
             sdpa_mask = mask
 
-    out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=sdpa_mask)
+    # Guard rows with zero unmasked keys (e.g. Tq > Tk with causal=True) against softmax(-inf) NaN
+    if isinstance(sdpa_mask, mx.array) and sdpa_mask.dtype == mx.bool_:
+        row_has_key = mx.any(sdpa_mask, axis=-1, keepdims=True)
+        col0 = mx.arange(Tk, dtype=mx.int32) == 0
+        safe_mask = mx.where(row_has_key, sdpa_mask, col0)
+        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=safe_mask)
+        out = mx.where(row_has_key, out, mx.zeros_like(out))
+    elif sdpa_mask == "causal" and Tq > Tk:
+        q_off = Tk - Tq
+        rows = mx.arange(Tq, dtype=mx.int32)[:, None] + q_off
+        cols = mx.arange(Tk, dtype=mx.int32)[None, :]
+        allow = rows >= cols
+        row_has_key = mx.any(allow, axis=-1, keepdims=True)
+        safe_mask = mx.where(row_has_key, allow, cols == 0)
+        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=safe_mask)
+        out = mx.where(row_has_key, out, mx.zeros_like(out))
+    else:
+        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=sdpa_mask)
     if return_lse:
-        lse = compute_lse_mlx(q, k, scale=scale, causal=causal, window_size=window_size, mask=mask)
+        lse = compute_lse_mlx(q, k, scale=scale, causal=causal, window_size=eff_win, mask=mask)
         return out, lse
     return out
 
@@ -387,16 +413,24 @@ def run_docmask_block(
 ):
     """Batched `[B, H, T, D]` document-masked attention via `doc_ids [B, T]` (`< 0` = padding)."""
     B, Hq, T, _ = q.shape
+    Dv = v.shape[-1]
+    if B == 0 or T == 0:
+        out = mx.zeros((B, Hq, T, Dv), dtype=q.dtype)
+        if return_lse:
+            return out, mx.full((B, Hq, T), -mx.inf, dtype=mx.float32)
+        return out
+
+    eff_win = int(window_size) if (window_size is not None and 0 < window_size < T) else -1
     same_doc = (doc_ids[:, None, :, None] >= 0) & (doc_ids[:, None, :, None] == doc_ids[:, None, None, :])
     rows = mx.arange(T, dtype=mx.int32)[None, None, :, None]
     cols = mx.arange(T, dtype=mx.int32)[None, None, None, :]
     allow = same_doc
     if causal:
         allow = allow & (rows >= cols)
-    if window_size is not None and window_size > 0:
-        allow = allow & ((rows - cols) < window_size)
+    if eff_win > 0:
+        allow = allow & ((rows - cols) < eff_win)
         if not causal:
-            allow = allow & ((cols - rows) < window_size)
+            allow = allow & ((cols - rows) < eff_win)
 
     row_has_key = mx.any(allow, axis=-1, keepdims=True)
     # Guard all-masked pad rows against softmax(-inf) NaN

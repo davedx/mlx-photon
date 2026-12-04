@@ -43,7 +43,7 @@ Repository = "https://github.com/davedx/mlx-photon"
 Issues = "https://github.com/davedx/mlx-photon/issues"
 
 [project.optional-dependencies]
-dev = ["ruff>=0.8"]
+dev = ["ruff>=0.8", "z3-solver>=4.13"]
 
 [tool.setuptools.packages.find]
 include = ["mlx_photon*"]

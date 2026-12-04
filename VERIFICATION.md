@@ -2,9 +2,9 @@
 
 Every attention kernel—and the default `backend="auto"` path—is gated against an **independent IEEE-754 `float64` analytical forward + backward oracle** (`mlx_photon/reference.py`), verified itself against central finite differences to `< 1e-7`.
 
-## What the Suite Covers (`15` test groups)
+## What the Suite Covers (`16` test groups + `38` Z3 symbolic proofs)
 
-Run with `python3 -m tests.verify_report` (or `--cpu` for CPU-only fallback):
+Run with `python3 -m tests.verify_report` (or `--cpu` for CPU-only fallback) and `uv run --with z3-solver python3 -m tests.verify_symbolic_z3`:
 
 1. **Oracle Self-Verification (`test_fp64_reference_against_finite_differences`)**:
    - Checks analytical `dQ, dK, dV` in `float64` against central finite differences (`< 1e-7` relative error) across dense causal GQA, bidirectional sliding window, and packed varlen with empty documents and padding tails.
@@ -20,6 +20,9 @@ Run with `python3 -m tests.verify_report` (or `--cpu` for CPU-only fallback):
 6. **Tile Boundaries, Head Dims, GQA Ratios, Auto Dispatch, `@mx.compile`, Determinism & Qwen3 Block (`tests/test_properties.py`)**:
    - Sweeps every tricky remainder around 16/32/64/128 tile boundaries (`T ∈ {1, 2, 7, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 95, 127, 128, 129}` — also catches tiny `< 4 KB` Metal `constant` address space buffer promotions!).
    - Covers `D ∈ {32, 64, 72, 80, 96, 128, 192, 256}`, GQA ratios `1..16`, non-contiguous `[B, T, H, D].transpose(0, 2, 1, 3)`, `@mx.compile` + `mx.value_and_grad` determinism, `test_nax_auto_dispatch_and_fallbacks`, and end-to-end gradients through a Qwen3 attention block.
+7. **TensorLean-Inspired Adversarial Edge Cases (`test_tensorlean_adversarial_edge_cases`) & Z3 Symbolic Kernel Proofs (`tests/verify_symbolic_z3.py`)**:
+   - Runtime contract tests covering FlashAttention-2/3/4 bug classes cataloged by TensorLean: empty tensors (`B=0`, `Tq=0`, `Tk=0` across dense, varlen, and docmask), huge `window_size` near `INT32_MAX`, `scale ∈ {0.0, 1e-40, -0.125}`, all-masked query rows (`Tq=32 > Tk=8` causal), and non-zero-offset sliced views.
+   - `tests/verify_symbolic_z3.py` formally proves **38 `QF_LIA` theorems in ~0.07s** (`UNSAT = 0 counterexamples`) across all `lq, lk ∈ [1, 2^28]` and all 4 `(causal × window)` modes: host window-clamp equivalence, loop-bound completeness (`[kb_start, kb_end)` and `[qb_start, qb_end)`), `!need_mask` fast-path soundness, signed 32-bit `int` overflow freedom, and memory-load bounds safety.
 
 ## Acceptance Thresholds (vs CPU FP64)
 

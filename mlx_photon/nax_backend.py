@@ -405,6 +405,14 @@ def _make_dense_nax_op(scale: float, causal: bool, window_size: int):
     return _dense_nax
 
 
+def _normalize_window_size(window_size: Optional[int], max_len: int) -> int:
+    """Disable redundant sliding windows (`window_size >= max_len`) to eliminate mask overhead
+    and guarantee signed 32-bit `int` overflow freedom in Metal kernels (FA-2 #3266 / FA-3 #3269)."""
+    if window_size is None or window_size <= 0 or window_size >= max_len:
+        return -1
+    return int(window_size)
+
+
 def run_dense_nax(
     q: mx.array,
     k: mx.array,
@@ -424,7 +432,7 @@ def run_dense_nax(
             return O, mx.full((B, Hq, Tq), -mx.inf, dtype=mx.float32)
         return O
 
-    win = int(window_size) if (window_size is not None and window_size > 0) else -1
+    win = _normalize_window_size(window_size, max(Tq, Tk))
     op = _make_dense_nax_op(float(scale), bool(causal), win)
     O, lse2 = op(q, k, v)
     if return_lse:
@@ -587,7 +595,7 @@ def run_varlen_tiles_nax(
             return O, mx.full((Hq, total_q), -mx.inf, dtype=mx.float32)
         return O
 
-    win = int(window_size) if (window_size is not None and window_size > 0) else -1
+    win = _normalize_window_size(window_size, max(total_q, total_k))
     op = _make_varlen_tiles_nax_op(float(scale), bool(causal), win)
     O, lse2 = op(q, k, v, q_tiles, k_tiles)
     if return_lse:
@@ -618,7 +626,9 @@ def run_varlen_nax(
             return O, mx.full((Hq, total_q), -mx.inf, dtype=mx.float32)
         return O
 
-    win = int(window_size) if (window_size is not None and window_size > 0) else -1
+    max_doc_q = int(np.max(np.diff(cu_q))) if len(cu_q) > 1 else 0
+    max_doc_k = int(np.max(np.diff(cu_k))) if len(cu_k) > 1 else 0
+    win = _normalize_window_size(window_size, max(1, max_doc_q, max_doc_k))
     q_tiles, nq, k_tiles, nk = _build_varlen_tiles(cu_q, cu_k, total_q, total_k)
     qt2 = q_tiles.reshape(-1, 5) if nq > 0 else mx.zeros((1, 5), dtype=mx.int32)
     kt2 = k_tiles.reshape(-1, 5) if nk > 0 else mx.zeros((1, 5), dtype=mx.int32)
@@ -686,6 +696,12 @@ def run_docmask_nax(
 ):
     """Execute batched `[B, H, T, D]` contiguous document-masked attention via NAX varlen kernels."""
     B, Hq, T, D = q.shape
+    if B == 0 or T == 0:
+        O = mx.zeros((B, Hq, T, D), dtype=q.dtype)
+        if return_lse:
+            return O, mx.full((B, Hq, T), -mx.inf, dtype=mx.float32)
+        return O
+
     Hkv = k.shape[1]
     if len(tiles_info) == 2:
         qt2, kt2 = tiles_info
@@ -693,7 +709,7 @@ def run_docmask_nax(
         q_tiles, nq, k_tiles, nk = tiles_info
         qt2 = q_tiles.reshape(-1, 5) if nq > 0 else mx.zeros((1, 5), dtype=mx.int32)
         kt2 = k_tiles.reshape(-1, 5) if nk > 0 else mx.zeros((1, 5), dtype=mx.int32)
-    win = int(window_size) if (window_size is not None and window_size > 0) else -1
+    win = _normalize_window_size(window_size, T)
 
     # [B, H, T, D] -> [B*T, H, D]
     qf = q.transpose(0, 2, 1, 3).reshape(B * T, Hq, D)
